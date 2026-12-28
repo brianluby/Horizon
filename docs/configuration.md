@@ -1053,7 +1053,7 @@ Webhook notification is optional and disabled unless `webhook.enabled` is `true`
 - `request_body`: Optional request body. If empty, Horizon sends a `GET` request. If provided, Horizon sends a `POST` request.
 - `headers`: Optional custom headers, one `Key: Value` pair per line.
 
-When `request_body` is a JSON object or array, Horizon renders placeholders and serializes it as JSON. When it is a string, Horizon renders it directly and detects JSON if the rendered string is valid JSON.
+When `request_body` is a JSON object or array, Horizon renders placeholders and serializes it as JSON. When it is a string, Horizon renders it directly and detects JSON if the rendered string is valid JSON; in a string that starts with `{` or `[`, substituted values are escaped for their JSON string context so quotes and newlines cannot break the body.
 
 ### Delivery Modes And Layouts
 

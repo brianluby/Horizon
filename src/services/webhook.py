@@ -10,7 +10,7 @@ from dataclasses import asdict, dataclass
 from enum import Enum
 from urllib.parse import quote, urlsplit, urlunsplit
 from datetime import datetime, timezone
-from typing import Any, List, Optional, Union, cast
+from typing import Any, cast, overload
 import httpx
 
 from ..ai.localization import get_labels
@@ -71,10 +71,12 @@ _SENSITIVE_HEADER_RE = re.compile(
 
 
 def _truncate(value: str, limit: int, split: str) -> str:
-    """Truncate a string to at most *limit* characters by splitting on *split*.
+    """Truncate a string to *limit* characters by splitting on *split*.
 
     Segments are accumulated in order until adding the next one would
-    exceed *limit* characters.  Remaining segments are dropped.
+    exceed *limit* characters.  Remaining segments are dropped. The first
+    segment is kept whole even when it exceeds *limit*, so a value without
+    the delimiter passes through unchanged.
 
     Args:
         value: The full text to truncate
@@ -99,13 +101,24 @@ def _truncate(value: str, limit: int, split: str) -> str:
     return split.join(kept)
 
 
+@overload
+def _render(template: str, variables: dict, *, json_escape: bool = False) -> str: ...
+@overload
+def _render(template: dict, variables: dict, *, json_escape: bool = False) -> dict: ...
+@overload
+def _render(template: list, variables: dict, *, json_escape: bool = False) -> list: ...
+@overload
+def _render(template: str | dict | list, variables: dict, *, json_escape: bool = False) -> str | dict | list: ...
 def _render(
-    template: Union[str, dict, list], variables: dict
-) -> Union[str, dict, list]:
+    template: str | dict | list, variables: dict, *, json_escape: bool = False
+) -> str | dict | list:
     """Replace #{key} and #{key?params} placeholders in a template.
 
     Supports strings, dicts, and lists.  For dicts/lists, walks all
     string values recursively and replaces placeholders.
+
+    With ``json_escape``, substituted values are escaped for a JSON string
+    context (use for string templates that are JSON documents).
 
     Parameterized syntax: #{key?limit=N&split=DELIM}
       - limit: maximum number of output characters
@@ -120,9 +133,9 @@ def _render(
         Same type as template, with placeholders replaced
     """
     if isinstance(template, dict):
-        return {k: _render(v, variables) for k, v in template.items()}
+        return {k: _render(v, variables, json_escape=json_escape) for k, v in template.items()}
     if isinstance(template, list):
-        return [_render(item, variables) for item in template]
+        return [_render(item, variables, json_escape=json_escape) for item in template]
     if isinstance(template, str):
 
         def _replace(match: re.Match) -> str:
@@ -134,7 +147,8 @@ def _render(
                 return match.group(0)  # leave placeholder unchanged
 
             if not params_str:
-                return str(value)
+                text = str(value)
+                return json.dumps(text, ensure_ascii=False)[1:-1] if json_escape else text
 
             # Parse params: ?limit=500&split=---
             raw_params = params_str.lstrip("?")
@@ -144,13 +158,19 @@ def _render(
                     k, v = pair.split("=", 1)
                     params[k] = v
 
-            limit = int(params.get("limit", "0")) if "limit" in params else 0
+            try:
+                limit = int(params.get("limit", "0")) if "limit" in params else 0
+            except ValueError:
+                # A malformed template must not crash delivery (incl. failure notices).
+                logger.warning("Invalid limit %r in webhook template; skipping truncation", params.get("limit"))
+                limit = 0
             split_delim = params.get("split", "---")
 
             if limit and split_delim:
-                return _truncate(str(value), limit, split_delim)
-
-            return str(value)
+                text = _truncate(str(value), limit, split_delim)
+            else:
+                text = str(value)
+            return json.dumps(text, ensure_ascii=False)[1:-1] if json_escape else text
 
         return _PLACEHOLDER_RE.sub(_replace, template)
     # int, float, bool, None — return as-is
@@ -163,7 +183,7 @@ def _format_markdown_for_webhook(value: str) -> str:
 
 
 def _prepare_variables_for_body(
-    raw_body: Union[str, dict, list, None], variables: dict
+    raw_body: str | dict | list | None, variables: dict
 ) -> dict:
     """Apply webhook-safe variable formatting before body rendering."""
     if raw_body is None or "summary" not in variables:
@@ -180,7 +200,7 @@ def _isjson(s: str) -> bool:
     return s.startswith("{") or s.startswith("[")
 
 
-def _extract_headers(headers_str: Optional[str]) -> dict:
+def _extract_headers(headers_str: str | None) -> dict:
     """Parse custom headers from a multi-line "Key: Value" string.
 
     Args:
@@ -353,7 +373,12 @@ class WebhookNotifier:
                 body_content = json.dumps(rendered_obj, ensure_ascii=False)
                 content_type = "application/json"
             elif isinstance(raw_body, str) and raw_body.strip():
-                rendered = cast(str, _render(raw_body, body_variables))
+                if _isjson(raw_body):
+                    # Escape substituted values for their JSON string context so
+                    # quotes/newlines in content cannot break the JSON body.
+                    rendered = cast(str, _render(raw_body, body_variables, json_escape=True))
+                else:
+                    rendered = cast(str, _render(raw_body, body_variables))
                 body_content = rendered
                 if _isjson(rendered):
                     try:
@@ -396,12 +421,12 @@ class WebhookNotifier:
     def build_daily_summary_messages(
         self,
         summary: str,
-        important_items: List[ContentItem],
+        important_items: list[ContentItem],
         all_items_count: int,
         date: str,
         lang: str,
         summarizer: DailySummarizer,
-    ) -> List[dict[str, Any]]:
+    ) -> list[dict[str, Any]]:
         """Build the variables for all webhook messages for one language."""
         if self.config.languages and lang not in self.config.languages:
             return []
@@ -426,7 +451,7 @@ class WebhookNotifier:
             return [{**base_vars, **message}]
 
         if self.config.delivery == "summary_and_items":
-            item_messages: List[dict[str, Any]] = []
+            item_messages: list[dict[str, Any]] = []
             overview = summarizer.generate_webhook_overview(
                 important_items,
                 date,
@@ -522,8 +547,20 @@ class WebhookNotifier:
                 detail=f"Webhook URL environment variable '{self.config.url_env}' is not set or empty.",
             )
 
-        request_url, body_content, headers = self._render_request_components(variables)
-        safe_url = redact_url(request_url)
+        try:
+            request_url, body_content, headers = self._render_request_components(variables)
+            safe_url = redact_url(request_url)
+        except Exception as e:
+            # A broken template must not crash the caller (e.g. failure notices).
+            self.console.print(
+                f"Webhook message rendering failed: {type(e).__name__}: {e}", style="red", markup=False
+            )
+            logger.error("Webhook rendering failed: %s", e)
+            return WebhookDeliveryResult(
+                WebhookDeliveryStatus.INTERNAL_FAILURE,
+                detail=str(e),
+                error_type=type(e).__name__,
+            )
         if body_content is not None:
             logger.debug(
                 "Webhook POST body prepared (%d chars)",
@@ -559,7 +596,8 @@ class WebhookNotifier:
                     body_content = card.render(media_id)
                 budget = budget or _RetryBudget()
                 method = "GET" if body_content is None else "POST"
-                body_kwargs = {} if body_content is None else {"content": body_content.encode("utf-8")}
+                body_kwargs: dict[str, Any] = {} if body_content is None else {"content": body_content.encode("utf-8")}
+                response: httpx.Response | None = None
                 for attempt in range(RATE_LIMIT_RETRIES + 1):
                     response = await safe_request(client, method, request_url, headers=headers, **body_kwargs)
                     if response.status_code != 429 or attempt == RATE_LIMIT_RETRIES:
@@ -571,6 +609,7 @@ class WebhookNotifier:
                     self.console.print(f"[yellow]Webhook rate limited, retrying in {wait:g}s[/yellow]")
                     await asyncio.sleep(wait)
 
+            assert response is not None  # the retry loop always runs at least once
             return self._handle_response_status(response, safe_url)
 
         except (httpx.InvalidURL, UnsafeURLError) as e:
@@ -614,7 +653,7 @@ class WebhookNotifier:
                 error_type=type(e).__name__,
             )
 
-    def _check_body_error_code(self, body: str) -> Optional[str]:
+    def _check_body_error_code(self, body: str) -> str | None:
         """Check if a 2xx response body contains a platform-specific error code.
 
         Returns a descriptive string if an error is detected, or None if the
@@ -743,7 +782,7 @@ class WebhookNotifier:
     async def send_daily_summary(
         self,
         summary: str,
-        important_items: List[ContentItem],
+        important_items: list[ContentItem],
         all_items_count: int,
         date: str,
         lang: str,

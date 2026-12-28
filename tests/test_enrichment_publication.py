@@ -6,12 +6,14 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import pytest
+from pydantic import HttpUrl
 from rich.console import Console
 
 from src.ai.enricher import EnrichmentBatchResult
 from src.ai.tokens import record_usage, reset_usage
 from src.models import (
     AIConfig,
+    AIProvider,
     ArtifactSource,
     ClassificationResult,
     Config,
@@ -28,6 +30,7 @@ from src.models import (
 from src.orchestrator import HorizonOrchestrator
 from src.scrapers.collector import FetchReport, SourceFetchOutcome
 from src.services.pages import _escape_jekyll_liquid
+from src.services.publisher import DeliveryCount
 from src.services.webhook import WebhookDeliveryResult, WebhookDeliveryStatus
 from src.services.wechat import WeChatDeliveryResult, WeChatDeliveryStatus, WeChatNotifier
 from src.storage.manager import StorageManager
@@ -36,7 +39,7 @@ from src.storage.manager import StorageManager
 @pytest.fixture
 def pipeline(tmp_path, monkeypatch):
     config = Config(
-        ai=AIConfig(provider="openai", model="test", api_key_env="TEST_API_KEY", languages=["zh"]),
+        ai=AIConfig(provider=AIProvider.OPENAI, model="test", api_key_env="TEST_API_KEY", languages=["zh"]),
         sources=SourcesConfig(),
     )
     orchestrator = HorizonOrchestrator(
@@ -47,7 +50,7 @@ def pipeline(tmp_path, monkeypatch):
         ContentItem(
             id=f"rss:test:{index}", source_type=SourceType.RSS,
             title=f"Original English title {index}",
-            url=f"https://example.com/{index}",
+            url=HttpUrl(f"https://example.com/{index}"),
             published_at=datetime.now(timezone.utc),
             processing=ProcessingResult(
                 classification=ClassificationResult(profile="tech-news", method="source_override"),
@@ -276,7 +279,7 @@ def test_publisher_delivers_only_the_artifacts_for_each_language(pipeline):
 @pytest.mark.parametrize("enabled,imap_enabled", [(False, True), (True, False), (True, True)])
 def test_email_delivery_does_not_require_imap(tmp_path, monkeypatch, enabled, imap_enabled):
     config = Config(
-        ai=AIConfig(provider="openai", model="test", api_key_env="TEST_API_KEY"),
+        ai=AIConfig(provider=AIProvider.OPENAI, model="test", api_key_env="TEST_API_KEY"),
         sources=SourcesConfig(),
         email=EmailConfig(
             enabled=enabled, imap_enabled=imap_enabled, email_address="news@example.com",
@@ -378,3 +381,42 @@ def test_published_pages_post_escapes_liquid_while_preserving_other_outputs(pipe
     assert delivery["summary"] == summary
     assert "{% raw %}" not in delivery["summary"]
     orchestrator.publisher.wechat.send_daily_summary.assert_awaited_once_with(summary, "zh")
+
+
+def test_webhook_delivery_crash_does_not_block_other_channels(pipeline):
+    orchestrator, _ = pipeline
+    publisher = orchestrator.publisher
+    publisher.webhook.send_daily_summary.side_effect = ValueError("broken template")
+
+    published = asyncio.run(publisher.publish([], total_fetched=2, date="2026-04-01"))
+
+    assert "Webhook delivery failed" in orchestrator.console.file.getvalue()
+    publisher.wechat.send_daily_summary.assert_awaited_once()
+    # A crash must not render as "skipped" (0/0); count one failed message.
+    assert published[0].deliveries["Webhook"] == DeliveryCount(0, 1)
+
+
+def test_subscriber_load_failure_does_not_block_other_channels(pipeline):
+    orchestrator, _ = pipeline
+    publisher = orchestrator.publisher
+    publisher.email = Mock()
+    publisher.email.send_daily_summary.return_value = 0
+    orchestrator.storage.load_subscribers = Mock(side_effect=ValueError("bad subscribers.json"))
+
+    published = asyncio.run(publisher.publish([], total_fetched=2, date="2026-04-01"))
+
+    assert "Email delivery failed" in orchestrator.console.file.getvalue()
+    publisher.webhook.send_daily_summary.assert_awaited_once()
+    publisher.wechat.send_daily_summary.assert_awaited_once()
+    assert published[0].deliveries["Email"] == DeliveryCount(0, 1)
+
+
+def test_notify_failure_reports_each_channel_even_if_one_raises(pipeline):
+    orchestrator, _ = pipeline
+    publisher = orchestrator.publisher
+    publisher.webhook.send_failure.side_effect = ValueError("broken template")
+
+    asyncio.run(publisher.notify_failure(RuntimeError("original failure")))
+
+    publisher.wechat.send_failure.assert_awaited_once()
+    assert "Webhook delivery failed" in orchestrator.console.file.getvalue()
