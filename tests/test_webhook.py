@@ -9,7 +9,7 @@ from unittest.mock import AsyncMock, MagicMock, Mock, patch
 from urllib.parse import parse_qs, urlsplit
 
 import httpx
-from pydantic import ValidationError
+from pydantic import HttpUrl, ValidationError
 from rich.console import Console
 
 from src.common.url_security import UnsafeURLError
@@ -664,8 +664,10 @@ class TestWebhookConfigModel:
             WebhookConfig(enabled=True, **{field: value})
 
     def test_each_valid_platform(self):
-        for platform in ["generic", "feishu", "lark", "dingtalk", "slack", "discord", "wecom"]:
-            assert WebhookConfig(enabled=True, platform=platform).platform == platform
+        platforms = ["generic", "feishu", "lark", "dingtalk", "slack", "discord", "wecom"]
+        for platform in platforms:
+            config = WebhookConfig.model_validate({"enabled": True, "platform": platform})
+            assert config.platform == platform
 
 
 # ── Helper to build a ContentItem for testing ──
@@ -677,7 +679,7 @@ def _make_item(title="Test Item", url="https://example.com/test", score=8.0):
         id="github:test:1",
         source_type=SourceType.GITHUB,
         title=title,
-        url=url,
+        url=HttpUrl(url),
         content="Some content",
         author="testuser",
         published_at=datetime(2026, 4, 24, 12, 0, 0, tzinfo=timezone.utc),
@@ -943,6 +945,7 @@ class TestSendDailySummary:
         news = _make_item(title="News")
         blog = _make_item(title="Blog", url="https://example.com/blog")
         blog.profile = "tech-blog"
+        assert blog.processing is not None
         blog.processing.classification.profile = "tech-blog"
 
         messages = notifier.build_daily_summary_messages(
@@ -977,6 +980,7 @@ class TestSendDailySummary:
         news = _make_item(title="News")
         blog = _make_item(title="Blog", url="https://example.com/blog")
         blog.profile = "tech-blog"
+        assert blog.processing is not None
         blog.processing.classification.profile = "tech-blog"
 
         messages = notifier.build_daily_summary_messages(
@@ -1350,7 +1354,7 @@ class TestURLValidation:
         assert "not set or empty" in str(console.print.call_args)
         result = _run_async(notifier.notify({}))
         assert result.status == WebhookDeliveryStatus.SKIPPED
-        assert "not set or empty" in result.detail
+        assert result.detail is not None and "not set or empty" in result.detail
 
 
 # ── HTTP status code handling ──
@@ -1360,13 +1364,14 @@ class TestURLValidation:
 def notify(monkeypatch):
     """Exercise notify() with a controlled transport outcome, including raw redirects."""
     monkeypatch.setenv(_TEST_URL_ENV, _TEST_URL)
-    notifier = WebhookNotifier(WebhookConfig(enabled=True, url_env=_TEST_URL_ENV), console=MagicMock())
+    console = MagicMock()
+    notifier = WebhookNotifier(WebhookConfig(enabled=True, url_env=_TEST_URL_ENV), console=console)
 
     def send(outcome):
         with patch("src.services.webhook.safe_request", AsyncMock(side_effect=[outcome])) as request:
             result = _run_async(notifier.notify({"date": "2026-04-24"}))
         request.assert_awaited_once()
-        return result, str(notifier.console.print.call_args_list)
+        return result, str(console.print.call_args_list)
 
     return send
 

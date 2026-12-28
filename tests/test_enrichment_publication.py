@@ -6,12 +6,14 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import pytest
+from pydantic import HttpUrl
 from rich.console import Console
 
 from src.ai.enricher import EnrichmentBatchResult
 from src.ai.tokens import record_usage, reset_usage
 from src.models import (
     AIConfig,
+    AIProvider,
     ArtifactSource,
     ClassificationResult,
     Config,
@@ -37,7 +39,7 @@ from src.storage.manager import StorageManager
 @pytest.fixture
 def pipeline(tmp_path, monkeypatch):
     config = Config(
-        ai=AIConfig(provider="openai", model="test", api_key_env="TEST_API_KEY", languages=["zh"]),
+        ai=AIConfig(provider=AIProvider.OPENAI, model="test", api_key_env="TEST_API_KEY", languages=["zh"]),
         sources=SourcesConfig(),
     )
     orchestrator = HorizonOrchestrator(
@@ -48,7 +50,7 @@ def pipeline(tmp_path, monkeypatch):
         ContentItem(
             id=f"rss:test:{index}", source_type=SourceType.RSS,
             title=f"Original English title {index}",
-            url=f"https://example.com/{index}",
+            url=HttpUrl(f"https://example.com/{index}"),
             published_at=datetime.now(timezone.utc),
             processing=ProcessingResult(
                 classification=ClassificationResult(profile="tech-news", method="source_override"),
@@ -277,7 +279,7 @@ def test_publisher_delivers_only_the_artifacts_for_each_language(pipeline):
 @pytest.mark.parametrize("enabled,imap_enabled", [(False, True), (True, False), (True, True)])
 def test_email_delivery_does_not_require_imap(tmp_path, monkeypatch, enabled, imap_enabled):
     config = Config(
-        ai=AIConfig(provider="openai", model="test", api_key_env="TEST_API_KEY"),
+        ai=AIConfig(provider=AIProvider.OPENAI, model="test", api_key_env="TEST_API_KEY"),
         sources=SourcesConfig(),
         email=EmailConfig(
             enabled=enabled, imap_enabled=imap_enabled, email_address="news@example.com",
