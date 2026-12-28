@@ -5,7 +5,7 @@ import json
 import os
 import pytest
 from datetime import datetime, timezone
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, Mock, patch
 from urllib.parse import parse_qs, urlsplit
 
 import httpx
@@ -152,6 +152,32 @@ class TestRenderDictAndList:
 )
 def test_truncate_keeps_whole_segments(value, limit, expected):
     assert _truncate(value, limit=limit, split="---") == expected
+
+
+class TestRenderInvalidLimit:
+    def test_non_numeric_limit_does_not_crash(self):
+        """A malformed template must not crash delivery; truncation is skipped."""
+        template = "#{summary?limit=abc}"
+        result = _render(template, {"summary": "hello world"})
+        assert result == "hello world"
+
+    def test_invalid_limit_inside_json_string_body(self):
+        template = '{"text":"#{summary?limit=abc}"}'
+        result = _render(template, {"summary": 'say "hi"'}, json_escape=True)
+        assert json.loads(result) == {"text": 'say "hi"'}
+
+
+class TestRenderJsonEscape:
+    def test_quotes_and_newlines_stay_valid_json(self):
+        template = '{"msg_type":"text","content":{"text":"#{summary}"}}'
+        summary = 'Item "A" said:\nline two'
+        result = _render(template, {"summary": summary}, json_escape=True)
+        assert json.loads(result)["content"]["text"] == summary
+
+    def test_plain_text_render_is_unchanged(self):
+        template = "#{summary}"
+        summary = 'Item "A" said:\nline two'
+        assert _render(template, {"summary": summary}) == summary
 
 
 class TestRenderParameterized:
@@ -570,13 +596,20 @@ class TestWebhookNotifier:
 
     @pytest.mark.parametrize("template, variables", [
         ("date=#{date}&result=#{result}", {"date": "2026-04-24", "result": "success"}),
-        # Literal substitution into a string template can produce invalid JSON.
-        ('{"content":"#{summary}"}', {"summary": 'AI called "GPT-5" is great'}),
-    ], ids=["form", "invalid-json-after-substitution"])
+    ], ids=["form"])
     def test_post_form_content_type(self, send_request, template, variables):
         request = send_request(variables, request_body=template)
         assert request.method == "POST"
         assert request.headers["Content-Type"] == "application/x-www-form-urlencoded"
+
+    def test_string_json_template_escapes_substituted_quotes(self, send_request):
+        """Quotes in a value must not break a string JSON template."""
+        request = send_request(
+            {"summary": 'AI called "GPT-5" is great'},
+            request_body='{"content":"#{summary}"}',
+        )
+        assert request.headers["Content-Type"] == "application/json"
+        assert json.loads(request.content)["content"] == 'AI called "GPT-5" is great'
 
     def test_custom_headers(self, send_request):
         request = send_request({}, request_body={"key": "value"}, headers="X-Auth: token123\nX-Secret: abc")
@@ -1677,3 +1710,55 @@ class TestWeComWebhook:
             summary="english", important_items=[_make_item()], all_items_count=1,
             date="2026-12-25", lang="en", summarizer=DailySummarizer(),
         ) == []
+
+
+class TestNotifyRenderingFailures:
+    def test_invalid_limit_does_not_crash_failure_notice(self, monkeypatch):
+        """A malformed template must not raise out of send_failure."""
+        monkeypatch.setenv(_TEST_URL_ENV, _TEST_URL)
+        config = WebhookConfig(
+            enabled=True, url_env=_TEST_URL_ENV,
+            request_body='{"text":"#{summary?limit=abc}"}',
+        )
+        notifier = WebhookNotifier(config, console=MagicMock())
+        request = AsyncMock(return_value=httpx.Response(200, text="OK"))
+        monkeypatch.setattr("src.services.webhook.safe_request", request)
+
+        _run_async(notifier.send_failure("2026-04-24", "original failure"))
+
+        request.assert_awaited_once()
+        assert request.await_args is not None
+        body = json.loads(request.await_args.kwargs["content"])
+        assert "original failure" in body["text"]
+
+    def test_string_json_body_escapes_quotes_and_newlines(self, monkeypatch):
+        monkeypatch.setenv(_TEST_URL_ENV, _TEST_URL)
+        summary = 'Item "A" said:\nline two'
+        config = WebhookConfig(
+            enabled=True, url_env=_TEST_URL_ENV,
+            request_body='{"msg_type":"text","content":{"text":"#{summary}"}}',
+        )
+        notifier = WebhookNotifier(config, console=MagicMock())
+        request = AsyncMock(return_value=httpx.Response(200, text="OK"))
+        monkeypatch.setattr("src.services.webhook.safe_request", request)
+
+        result = _run_async(notifier.notify({"summary": summary}))
+
+        assert result.sent
+        assert request.await_args is not None
+        assert request.await_args.kwargs["headers"]["Content-Type"] == "application/json"
+        body = json.loads(request.await_args.kwargs["content"])
+        assert body["content"]["text"] == summary
+
+    def test_render_crash_returns_internal_failure(self, monkeypatch):
+        monkeypatch.setenv(_TEST_URL_ENV, _TEST_URL)
+        config = WebhookConfig(enabled=True, url_env=_TEST_URL_ENV)
+        notifier = WebhookNotifier(config, console=MagicMock())
+        monkeypatch.setattr(
+            notifier, "_render_request_components", Mock(side_effect=ValueError("boom"))
+        )
+
+        result = _run_async(notifier.notify({"date": "2026-04-24"}))
+
+        assert result.status == WebhookDeliveryStatus.INTERNAL_FAILURE
+        assert result.error_type == "ValueError"

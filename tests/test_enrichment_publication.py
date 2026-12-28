@@ -28,6 +28,7 @@ from src.models import (
 from src.orchestrator import HorizonOrchestrator
 from src.scrapers.collector import FetchReport, SourceFetchOutcome
 from src.services.pages import _escape_jekyll_liquid
+from src.services.publisher import DeliveryCount
 from src.services.webhook import WebhookDeliveryResult, WebhookDeliveryStatus
 from src.services.wechat import WeChatDeliveryResult, WeChatDeliveryStatus, WeChatNotifier
 from src.storage.manager import StorageManager
@@ -378,3 +379,26 @@ def test_published_pages_post_escapes_liquid_while_preserving_other_outputs(pipe
     assert delivery["summary"] == summary
     assert "{% raw %}" not in delivery["summary"]
     orchestrator.publisher.wechat.send_daily_summary.assert_awaited_once_with(summary, "zh")
+
+
+def test_webhook_delivery_crash_does_not_block_other_channels(pipeline):
+    orchestrator, _ = pipeline
+    publisher = orchestrator.publisher
+    publisher.webhook.send_daily_summary.side_effect = ValueError("broken template")
+
+    published = asyncio.run(publisher.publish([], total_fetched=2, date="2026-04-01"))
+
+    assert "Webhook delivery failed" in orchestrator.console.file.getvalue()
+    publisher.wechat.send_daily_summary.assert_awaited_once()
+    assert published[0].deliveries["Webhook"] == DeliveryCount(0, 0)
+
+
+def test_notify_failure_reports_each_channel_even_if_one_raises(pipeline):
+    orchestrator, _ = pipeline
+    publisher = orchestrator.publisher
+    publisher.webhook.send_failure.side_effect = ValueError("broken template")
+
+    asyncio.run(publisher.notify_failure(RuntimeError("original failure")))
+
+    publisher.wechat.send_failure.assert_awaited_once()
+    assert "Webhook delivery failed" in orchestrator.console.file.getvalue()

@@ -12,7 +12,7 @@ from ..storage.manager import StorageManager
 from .email import EmailManager
 from .pages import save_pages_post
 from .webhook import WebhookNotifier
-from .wechat import WeChatNotifier
+from .wechat import WeChatNotifier, WeChatDeliveryResult, WeChatDeliveryStatus
 
 
 @dataclass(frozen=True)
@@ -85,22 +85,42 @@ class DigestPublisher:
                 self.console.print(f"{self.icons['email']} Sending {lang.upper()} email summary...", markup=False)
                 subject = f"Horizon Summary ({lang.upper()}) - {date}"
                 subscribers = self.storage.load_subscribers()
-                sent = self.email.send_daily_summary(summary, subject, subscribers, language=lang)
+                try:
+                    sent = self.email.send_daily_summary(summary, subject, subscribers, language=lang)
+                except Exception as exc:
+                    self._report_delivery_failure("Email", lang, exc)
+                    sent = 0
                 digest.deliveries["Email"] = DeliveryCount(sent, len(subscribers))
             if self.webhook:
-                messages = await self.webhook.send_daily_summary(
-                    summary=summary,
-                    important_items=localized,
-                    all_items_count=total_fetched,
-                    date=date,
-                    lang=lang,
-                    summarizer=self.summarizer,
-                )
+                try:
+                    messages = await self.webhook.send_daily_summary(
+                        summary=summary,
+                        important_items=localized,
+                        all_items_count=total_fetched,
+                        date=date,
+                        lang=lang,
+                        summarizer=self.summarizer,
+                    )
+                except Exception as exc:
+                    self._report_delivery_failure("Webhook", lang, exc)
+                    messages = []
                 digest.deliveries["Webhook"] = DeliveryCount(sum(m.sent for m in messages), len(messages))
             if self.wechat:
-                result = await self.wechat.send_daily_summary(summary, lang)
+                try:
+                    result = await self.wechat.send_daily_summary(summary, lang)
+                except Exception as exc:
+                    self._report_delivery_failure("WeChat", lang, exc)
+                    result = WeChatDeliveryResult(WeChatDeliveryStatus.INTERNAL_FAILURE, str(exc))
                 digest.deliveries["WeChat"] = DeliveryCount(int(result.sent), 0 if result.language_filtered else 1)
         return published
+
+    def _report_delivery_failure(self, channel: str, lang: str, exc: Exception) -> None:
+        # One failed destination must not block the other channels or languages.
+        self.console.print(
+            f"{self.icons['warning']} {channel} delivery failed for {lang.upper()}: "
+            f"{type(exc).__name__}: {exc}\n",
+            style="yellow", markup=False,
+        )
 
     def _publish_pages(self, summary: str, date: str, lang: str) -> bool:
         # The local archive is required, but a failed Pages copy must not block delivery.
@@ -117,6 +137,10 @@ class DigestPublisher:
 
     async def notify_failure(self, error: Exception) -> None:
         date = datetime.now(timezone.utc).date().isoformat()
-        for notifier in (self.webhook, self.wechat):
+        for name, notifier in (("Webhook", self.webhook), ("WeChat", self.wechat)):
             if notifier:
-                await notifier.send_failure(date=date, error_message=str(error))
+                try:
+                    await notifier.send_failure(date=date, error_message=str(error))
+                except Exception as exc:
+                    # Reporting a failure must not mask the original error.
+                    self._report_delivery_failure(name, "failure notice", exc)
