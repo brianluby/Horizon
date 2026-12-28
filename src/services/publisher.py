@@ -84,13 +84,17 @@ class DigestPublisher:
             if self.email:
                 self.console.print(f"{self.icons['email']} Sending {lang.upper()} email summary...", markup=False)
                 subject = f"Horizon Summary ({lang.upper()}) - {date}"
-                subscribers = self.storage.load_subscribers()
+                subscribers: list[str] = []
+                email_failed = False
                 try:
+                    subscribers = self.storage.load_subscribers()
                     sent = self.email.send_daily_summary(summary, subject, subscribers, language=lang)
                 except Exception as exc:
                     self._report_delivery_failure("Email", lang, exc)
-                    sent = 0
-                digest.deliveries["Email"] = DeliveryCount(sent, len(subscribers))
+                    sent, email_failed = 0, True
+                # A crash must not render as "skipped": keep expected nonzero.
+                expected = max(len(subscribers), 1) if email_failed else len(subscribers)
+                digest.deliveries["Email"] = DeliveryCount(sent, expected)
             if self.webhook:
                 try:
                     messages = await self.webhook.send_daily_summary(
@@ -103,8 +107,10 @@ class DigestPublisher:
                     )
                 except Exception as exc:
                     self._report_delivery_failure("Webhook", lang, exc)
-                    messages = []
-                digest.deliveries["Webhook"] = DeliveryCount(sum(m.sent for m in messages), len(messages))
+                    # A crash must not render as "skipped": count one failed message.
+                    digest.deliveries["Webhook"] = DeliveryCount(0, 1)
+                else:
+                    digest.deliveries["Webhook"] = DeliveryCount(sum(m.sent for m in messages), len(messages))
             if self.wechat:
                 try:
                     result = await self.wechat.send_daily_summary(summary, lang)

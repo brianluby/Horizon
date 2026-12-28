@@ -392,7 +392,23 @@ def test_webhook_delivery_crash_does_not_block_other_channels(pipeline):
 
     assert "Webhook delivery failed" in orchestrator.console.file.getvalue()
     publisher.wechat.send_daily_summary.assert_awaited_once()
-    assert published[0].deliveries["Webhook"] == DeliveryCount(0, 0)
+    # A crash must not render as "skipped" (0/0); count one failed message.
+    assert published[0].deliveries["Webhook"] == DeliveryCount(0, 1)
+
+
+def test_subscriber_load_failure_does_not_block_other_channels(pipeline):
+    orchestrator, _ = pipeline
+    publisher = orchestrator.publisher
+    publisher.email = Mock()
+    publisher.email.send_daily_summary.return_value = 0
+    orchestrator.storage.load_subscribers = Mock(side_effect=ValueError("bad subscribers.json"))
+
+    published = asyncio.run(publisher.publish([], total_fetched=2, date="2026-04-01"))
+
+    assert "Email delivery failed" in orchestrator.console.file.getvalue()
+    publisher.webhook.send_daily_summary.assert_awaited_once()
+    publisher.wechat.send_daily_summary.assert_awaited_once()
+    assert published[0].deliveries["Email"] == DeliveryCount(0, 1)
 
 
 def test_notify_failure_reports_each_channel_even_if_one_raises(pipeline):
